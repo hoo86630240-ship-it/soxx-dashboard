@@ -1,9 +1,10 @@
+
 name: Update SOXX data
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/15 14-21 * * 1-5"
-    - cron: "10 22 * * 1-5"
+    - cron: "*/15 0-1,9-22 * * 1-5"
+    - cron: "*/15 0-1 * * 6"
 permissions:
   contents: write
 jobs:
@@ -15,22 +16,33 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, urllib.request, datetime
-          def bars(rng, itv):
-              url = "https://query1.finance.yahoo.com/v8/finance/chart/SOXX?range=%s&interval=%s" % (rng, itv)
+          def fetch_chart(rng, itv):
+              url = f"https://query1.finance.yahoo.com/v8/finance/chart/SOXX?range={rng}&interval={itv}&includePrePost=true"
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              res = json.load(urllib.request.urlopen(req, timeout=30))["chart"]["result"][0]
+              return json.load(urllib.request.urlopen(req, timeout=30))["chart"]["result"][0]
+          def to_bars(res):
               q = res["indicators"]["quote"][0]
               out = {}
               for i, ts in enumerate(res["timestamp"]):
                   o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
-                  if None in (o, h, l, c):
-                      continue
+                  if None in (o, h, l, c): continue
                   d = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).date().isoformat()
                   out[d] = {"d": d, "o": round(o, 2), "h": round(h, 2), "l": round(l, 2), "c": round(c, 2)}
               return [out[k] for k in sorted(out)]
-          weekly, daily = bars("10y", "1wk"), bars("1y", "1d")
+          rw, rd = fetch_chart("10y", "1wk"), fetch_chart("1y", "1d")
+          weekly, daily = to_bars(rw), to_bars(rd)
           if len(weekly) < 100 or len(daily) < 60:
               raise SystemExit("데이터 부족")
+          meta = rd.get("meta", {})
+          base_c = daily[-1]["c"]
+          ext = None
+          pre_p, post_p = meta.get("preMarketPrice"), meta.get("postMarketPrice")
+          pre_t, post_t = meta.get("preMarketTime") or 0, meta.get("postMarketTime") or 0
+          reg_t = meta.get("regularMarketTime") or 0
+          if pre_p and pre_t >= max(post_t, reg_t):
+              ext = {"label": "프리", "price": round(pre_p, 2), "chg": round((pre_p / base_c - 1) * 100, 2)}
+          elif post_p and post_t >= max(pre_t, reg_t):
+              ext = {"label": "애프터", "price": round(post_p, 2), "chg": round((post_p / base_c - 1) * 100, 2)}
           now = datetime.datetime.now(datetime.timezone.utc)
           kst = now.astimezone(datetime.timezone(datetime.timedelta(hours=9)))
           payload = {
@@ -42,6 +54,7 @@ jobs:
               "daily_1y": daily,
               "daily": daily[-130:],
               "last": dict(daily[-1], chg=round((daily[-1]["c"] / daily[-2]["c"] - 1) * 100, 2)),
+              "ext": ext,
           }
           with open("data.json", "w", encoding="utf-8") as fh:
               json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
@@ -49,9 +62,9 @@ jobs:
           PY
       - name: 변경 시 커밋·푸시
         run: |
-          if git diff --quiet -- data.json; then exit 0; fi
+          git add data.json
+          if git diff --cached --quiet -- data.json; then exit 0; fi
           git config user.name "soxx-data-bot"
           git config user.email "soxx-data-bot@users.noreply.github.com"
-          git add data.json
           git commit -m "data: SOXX $(date -u +'%Y-%m-%d %H:%M')Z"
           git push
